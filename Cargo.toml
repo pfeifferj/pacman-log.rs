@@ -1,0 +1,23 @@
+[package]
+name = "pacman-log"
+version = "0.1.0"
+edition = "2024"
+authors = ["Josephine Pfeiffer <hi@josie.lol>"]
+description = "A Rust library for parsing and querying pacman logs"
+license = "GPL-3.0"
+repository = "https://github.com/pfeifferj/pacman-log.rs"
+keywords = ["pacman", "archlinux", "log", "parser"]
+categories = ["parsing", "filesystem"]
+
+[features]
+default = []
+serde = ["dep:serde", "chrono/serde"]
+
+[dependencies]
+chrono = "0.4"
+thiserror = "2"
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+serde_json = "1"
