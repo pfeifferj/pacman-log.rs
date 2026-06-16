@@ -32,18 +32,12 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use thiserror::Error;
 
 pub const DEFAULT_LOG_PATH: &str = "/var/log/pacman.log";
 const CHUNK_SIZE: usize = 64 * 1024;
 
-#[derive(Error, Debug)]
-pub enum Error {
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Error = std::io::Error;
+pub type Result<T> = std::io::Result<T>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -79,12 +73,6 @@ impl std::str::FromStr for Action {
             "reinstalled" => Ok(Action::Reinstalled),
             _ => Err(()),
         }
-    }
-}
-
-impl Action {
-    fn parse(s: &str) -> Option<Self> {
-        s.parse().ok()
     }
 }
 
@@ -151,7 +139,7 @@ fn parse_action(s: &str) -> Option<(Action, String, Option<String>, Option<Strin
         return None;
     }
 
-    let action = Action::parse(parts[0])?;
+    let action: Action = parts[0].parse().ok()?;
     let rest = parts[1];
 
     let paren_start = rest.find('(')?;
@@ -184,25 +172,13 @@ fn parse_action(s: &str) -> Option<(Action, String, Option<String>, Option<Strin
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadDirection {
-    Forward,
-    Reverse,
-}
-
 #[derive(Debug, Clone)]
-pub struct Filter {
+pub(crate) struct Filter {
     action: Option<Action>,
     package: Option<String>,
     package_exact: Option<String>,
     since: Option<DateTime<FixedOffset>>,
     until: Option<DateTime<FixedOffset>>,
-}
-
-impl Default for Filter {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Filter {
@@ -251,7 +227,7 @@ impl Filter {
 
 pub struct LogReader {
     path: PathBuf,
-    direction: ReadDirection,
+    reverse: bool,
     filter: Filter,
 }
 
@@ -263,7 +239,7 @@ impl LogReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Self {
         LogReader {
             path: path.as_ref().to_path_buf(),
-            direction: ReadDirection::Forward,
+            reverse: false,
             filter: Filter::new(),
         }
     }
@@ -276,7 +252,7 @@ impl LogReader {
     /// Read entries in reverse order (most recent first).
     #[must_use]
     pub fn reverse(mut self) -> Self {
-        self.direction = ReadDirection::Reverse;
+        self.reverse = true;
         self
     }
 
@@ -318,33 +294,14 @@ impl LogReader {
 
 impl IntoIterator for LogReader {
     type Item = Result<LogEntry>;
-    type IntoIter = LogIterator;
+    type IntoIter = Box<dyn Iterator<Item = Result<LogEntry>>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        LogIterator::new(self.path, self.direction, self.filter)
-    }
-}
-
-pub struct LogIterator {
-    inner: Box<dyn Iterator<Item = Result<LogEntry>>>,
-}
-
-impl LogIterator {
-    fn new(path: PathBuf, direction: ReadDirection, filter: Filter) -> Self {
-        let inner: Box<dyn Iterator<Item = Result<LogEntry>>> = match direction {
-            ReadDirection::Forward => Box::new(ForwardIterator::new(path, filter)),
-            ReadDirection::Reverse => Box::new(ReverseIterator::new(path, filter)),
-        };
-
-        LogIterator { inner }
-    }
-}
-
-impl Iterator for LogIterator {
-    type Item = Result<LogEntry>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
+        if self.reverse {
+            Box::new(ReverseIterator::new(self.path, self.filter))
+        } else {
+            Box::new(ForwardIterator::new(self.path, self.filter))
+        }
     }
 }
 
@@ -365,7 +322,7 @@ impl ForwardIterator {
             Err(e) => ForwardIterator {
                 reader: None,
                 filter,
-                error: Some(Error::Io(e)),
+                error: Some(e),
             },
         }
     }
@@ -391,7 +348,7 @@ impl Iterator for ForwardIterator {
                     }
                 }
                 Err(e) => {
-                    return Some(Err(Error::Io(e)));
+                    return Some(Err(e));
                 }
             }
         }
@@ -432,7 +389,7 @@ impl ReverseIterator {
                 incomplete_utf8: Vec::new(),
                 buffer: VecDeque::new(),
                 filter,
-                error: Some(Error::Io(e)),
+                error: Some(e),
                 done: true,
             },
         }
