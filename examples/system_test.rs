@@ -44,4 +44,18 @@ fn main() {
         .filter_map(|e| e.ok())
         .count();
     println!("{} entries", total);
+
+    println!("\n=== Last 3 transactions ===");
+    let txns: Vec<_> = LogReader::system()
+        .transactions()
+        .filter_map(|t| t.ok())
+        .collect();
+    for txn in txns.iter().rev().take(3) {
+        println!(
+            "{} {} ({} ops)",
+            txn.started.format("%Y-%m-%d %H:%M"),
+            txn.command.as_deref().unwrap_or("(direct)"),
+            txn.operations.len()
+        );
+    }
 }

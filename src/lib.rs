@@ -28,7 +28,7 @@
 use chrono::{DateTime, FixedOffset};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -95,30 +95,12 @@ pub fn parse_line(line: &str) -> Option<LogEntry> {
 
 impl LogEntry {
     fn parse(line: &str) -> Option<Self> {
-        if !line.starts_with('[') {
+        let (timestamp_str, caller, msg) = split_leader(line)?;
+        if caller != "ALPM" {
             return None;
         }
-
-        let timestamp_end = line.find(']')?;
-        let timestamp_str = &line[1..timestamp_end];
-
-        let rest = line.get(timestamp_end + 2..)?;
-
-        if !rest.starts_with("[ALPM]") {
-            return None;
-        }
-
-        let source_end = rest.find(']')?;
-        let action_str = rest.get(source_end + 2..)?.trim();
-
-        if action_str.is_empty() {
-            return None;
-        }
-
-        let (action, package, old_version, new_version) = parse_action(action_str)?;
-
+        let (action, package, old_version, new_version) = parse_action(msg.trim())?;
         let timestamp = parse_timestamp(timestamp_str)?;
-
         Some(LogEntry {
             timestamp,
             action,
@@ -127,6 +109,23 @@ impl LogEntry {
             new_version,
         })
     }
+}
+
+/// Split a raw log line into its `(timestamp, caller, message)` parts.
+///
+/// libalpm writes every line as `[timestamp] [caller] message`.
+fn split_leader(line: &str) -> Option<(&str, &str, &str)> {
+    let line = line.strip_prefix('[')?;
+    let ts_end = line.find(']')?;
+    let timestamp = &line[..ts_end];
+
+    let rest = line.get(ts_end + 2..)?;
+    let rest = rest.strip_prefix('[')?;
+    let caller_end = rest.find(']')?;
+    let caller = &rest[..caller_end];
+
+    let msg = rest.get(caller_end + 2..)?;
+    Some((timestamp, caller, msg))
 }
 
 fn parse_timestamp(s: &str) -> Option<DateTime<FixedOffset>> {
@@ -170,6 +169,94 @@ fn parse_action(s: &str) -> Option<(Action, String, Option<String>, Option<Strin
             Some((action, package, Some(version.clone()), Some(version)))
         }
     }
+}
+
+/// The component that emitted a log line, taken from the second bracketed field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum Caller {
+    Pacman,
+    Alpm,
+    AlpmScriptlet,
+    Unknown,
+}
+
+impl Caller {
+    fn from_field(s: &str) -> Self {
+        match s {
+            "PACMAN" => Caller::Pacman,
+            "ALPM" => Caller::Alpm,
+            "ALPM-SCRIPTLET" => Caller::AlpmScriptlet,
+            _ => Caller::Unknown,
+        }
+    }
+}
+
+/// A parsed log line of any kind, not just package operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Entry {
+    pub timestamp: DateTime<FixedOffset>,
+    pub caller: Caller,
+    pub event: Event,
+}
+
+/// What a log line represents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum Event {
+    /// A package operation. Carries the same `timestamp` as the enclosing [`Entry`].
+    Operation(LogEntry),
+    /// A pacman invocation, e.g. the command behind `Running 'pacman -Syu'`.
+    Command(String),
+    TransactionStart,
+    TransactionComplete,
+    /// Any other line: hooks, scriptlet output, sync notices, warnings, errors.
+    Other(String),
+}
+
+/// Parse any pacman log line into an [`Entry`], not just package operations.
+///
+/// Returns None if the line is not a well-formed `[timestamp] [caller] message`.
+pub fn parse_entry(line: &str) -> Option<Entry> {
+    let (timestamp_str, caller_field, msg) = split_leader(line)?;
+    let timestamp = parse_timestamp(timestamp_str)?;
+    let caller = Caller::from_field(caller_field);
+    let msg = msg.trim();
+
+    let event = if msg == "transaction started" {
+        Event::TransactionStart
+    } else if msg == "transaction completed" {
+        Event::TransactionComplete
+    } else if let Some(cmd) = (caller == Caller::Pacman)
+        .then(|| {
+            msg.strip_prefix("Running '")
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .flatten()
+    {
+        Event::Command(cmd.to_string())
+    } else if let Some(op) = (caller == Caller::Alpm)
+        .then(|| parse_action(msg))
+        .flatten()
+    {
+        let (action, package, old_version, new_version) = op;
+        Event::Operation(LogEntry {
+            timestamp,
+            action,
+            package,
+            old_version,
+            new_version,
+        })
+    } else {
+        Event::Other(msg.to_string())
+    };
+
+    Some(Entry {
+        timestamp,
+        caller,
+        event,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -290,6 +377,48 @@ impl LogReader {
         self.filter.until = Some(timestamp);
         self
     }
+
+    /// Iterate over every log line as an [`Entry`], in forward order.
+    ///
+    /// Unlike the [`IntoIterator`] impl, this yields all line types (commands,
+    /// transaction markers, hook and scriptlet output) and ignores the filters.
+    pub fn entries(self) -> impl Iterator<Item = Result<Entry>> {
+        EntryIterator::new(self.path)
+    }
+
+    /// Group package operations into transactions, in forward order.
+    ///
+    /// Each [`Transaction`] is delimited by the `transaction started` and
+    /// `transaction completed` markers and tagged with the most recent pacman
+    /// command logged before it. A transaction left open by a truncated log is
+    /// still yielded, with `completed` set to `None`.
+    pub fn transactions(self) -> impl Iterator<Item = Result<Transaction>> {
+        TransactionIterator::new(EntryIterator::new(self.path))
+    }
+}
+
+/// A single pacman commit: the operations applied between a `transaction
+/// started` and `transaction completed` marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Transaction {
+    pub command: Option<String>,
+    pub started: DateTime<FixedOffset>,
+    pub completed: Option<DateTime<FixedOffset>>,
+    pub operations: Vec<LogEntry>,
+}
+
+/// Tally how often each pacman command was run across a stream of entries.
+///
+/// Drop errors first, e.g. `command_counts(reader.entries().filter_map(Result::ok))`.
+pub fn command_counts(entries: impl Iterator<Item = Entry>) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for entry in entries {
+        if let Event::Command(cmd) = entry.event {
+            *counts.entry(cmd).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 impl IntoIterator for LogReader {
@@ -352,6 +481,106 @@ impl Iterator for ForwardIterator {
                 }
             }
         }
+    }
+}
+
+struct EntryIterator {
+    reader: Option<BufReader<File>>,
+    error: Option<Error>,
+}
+
+impl EntryIterator {
+    fn new(path: PathBuf) -> Self {
+        match File::open(&path) {
+            Ok(file) => EntryIterator {
+                reader: Some(BufReader::new(file)),
+                error: None,
+            },
+            Err(e) => EntryIterator {
+                reader: None,
+                error: Some(e),
+            },
+        }
+    }
+}
+
+impl Iterator for EntryIterator {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(error) = self.error.take() {
+            return Some(Err(error));
+        }
+
+        let reader = self.reader.as_mut()?;
+
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    if let Some(entry) = parse_entry(&line) {
+                        return Some(Ok(entry));
+                    }
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+struct TransactionIterator<I> {
+    entries: I,
+    last_command: Option<String>,
+}
+
+impl<I> TransactionIterator<I> {
+    fn new(entries: I) -> Self {
+        TransactionIterator {
+            entries,
+            last_command: None,
+        }
+    }
+}
+
+impl<I: Iterator<Item = Result<Entry>>> Iterator for TransactionIterator<I> {
+    type Item = Result<Transaction>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut current: Option<Transaction> = None;
+
+        for entry in self.entries.by_ref() {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => return Some(Err(e)),
+            };
+
+            match entry.event {
+                Event::Command(cmd) => self.last_command = Some(cmd),
+                Event::TransactionStart => {
+                    current = Some(Transaction {
+                        command: self.last_command.take(),
+                        started: entry.timestamp,
+                        completed: None,
+                        operations: Vec::new(),
+                    });
+                }
+                Event::TransactionComplete => {
+                    if let Some(mut txn) = current.take() {
+                        txn.completed = Some(entry.timestamp);
+                        return Some(Ok(txn));
+                    }
+                }
+                Event::Operation(op) => {
+                    if let Some(txn) = current.as_mut() {
+                        txn.operations.push(op);
+                    }
+                }
+                Event::Other(_) => {}
+            }
+        }
+
+        current.map(Ok)
     }
 }
 
@@ -772,5 +1001,151 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         assert!(json.contains("neovim"));
         assert!(json.contains("Installed"));
+    }
+
+    #[test]
+    fn test_parse_entry_line_types() {
+        type Check = fn(&Event) -> bool;
+        let cases: &[(&str, Caller, Check)] = &[
+            (
+                "[2024-01-15T10:30:45+0100] [ALPM] installed neovim (0.9.4-1)",
+                Caller::Alpm,
+                |e| matches!(e, Event::Operation(o) if o.package == "neovim"),
+            ),
+            (
+                "[2024-01-15T10:30:48+0100] [PACMAN] Running 'pacman -Syu'",
+                Caller::Pacman,
+                |e| matches!(e, Event::Command(c) if c == "pacman -Syu"),
+            ),
+            (
+                "[2024-01-15T10:30:48+0100] [PACMAN] starting full system upgrade",
+                Caller::Pacman,
+                |e| matches!(e, Event::Other(m) if m == "starting full system upgrade"),
+            ),
+            (
+                "[2024-01-15T10:30:58+0100] [ALPM] transaction started",
+                Caller::Alpm,
+                |e| matches!(e, Event::TransactionStart),
+            ),
+            (
+                "[2024-01-15T10:30:59+0100] [ALPM] transaction completed",
+                Caller::Alpm,
+                |e| matches!(e, Event::TransactionComplete),
+            ),
+            (
+                "[2024-01-15T10:30:59+0100] [ALPM] running 'gtk-update-icon-cache.hook'...",
+                Caller::Alpm,
+                |e| matches!(e, Event::Other(m) if m.contains("hook")),
+            ),
+            (
+                "[2024-01-15T10:31:00+0100] [ALPM-SCRIPTLET] ==> WARNING: check config",
+                Caller::AlpmScriptlet,
+                |e| matches!(e, Event::Other(m) if m.contains("WARNING")),
+            ),
+            (
+                "[2024-01-15T10:31:01+0100] [UNKNOWN] something happened",
+                Caller::Unknown,
+                |e| matches!(e, Event::Other(_)),
+            ),
+        ];
+
+        for (line, caller, check) in cases {
+            let entry = parse_entry(line).unwrap_or_else(|| panic!("failed to parse: {line}"));
+            assert_eq!(entry.caller, *caller, "caller mismatch for: {line}");
+            assert!(check(&entry.event), "event mismatch for: {line}");
+        }
+    }
+
+    #[test]
+    fn test_parse_entry_rejects_malformed() {
+        assert!(parse_entry("not a log line").is_none());
+        assert!(parse_entry("[bad-timestamp] [ALPM] installed x (1-1)").is_none());
+    }
+
+    fn create_transaction_log() -> NamedTempFile {
+        let mut file = NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "[2024-01-15T10:30:48+0100] [PACMAN] Running 'pacman -Syu'\n\
+             [2024-01-15T10:30:48+0100] [PACMAN] starting full system upgrade\n\
+             [2024-01-15T10:30:58+0100] [ALPM] transaction started\n\
+             [2024-01-15T10:30:59+0100] [ALPM] upgraded linux (6.6.8-1 -> 6.6.9-1)\n\
+             [2024-01-15T10:31:00+0100] [ALPM] installed neovim (0.9.4-1)\n\
+             [2024-01-15T10:31:01+0100] [ALPM] transaction completed\n"
+        )
+        .unwrap();
+        file
+    }
+
+    #[test]
+    fn test_transactions_basic() {
+        let file = create_transaction_log();
+        let txns: Vec<_> = LogReader::open(file.path())
+            .transactions()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        assert_eq!(txns.len(), 1);
+        let txn = &txns[0];
+        assert_eq!(txn.command.as_deref(), Some("pacman -Syu"));
+        assert!(txn.completed.is_some());
+        assert_eq!(txn.operations.len(), 2);
+        assert_eq!(txn.operations[0].package, "linux");
+        assert_eq!(txn.operations[1].package, "neovim");
+    }
+
+    #[test]
+    fn test_transactions_truncated_log_yields_open() {
+        let mut file = NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "[2024-01-15T10:30:58+0100] [ALPM] transaction started\n\
+             [2024-01-15T10:31:00+0100] [ALPM] installed neovim (0.9.4-1)\n"
+        )
+        .unwrap();
+
+        let txns: Vec<_> = LogReader::open(file.path())
+            .transactions()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        assert_eq!(txns.len(), 1);
+        assert_eq!(txns[0].completed, None);
+        assert_eq!(txns[0].command, None);
+        assert_eq!(txns[0].operations.len(), 1);
+    }
+
+    #[test]
+    fn test_command_counts() {
+        let mut file = NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "[2024-01-15T10:30:48+0100] [PACMAN] Running 'pacman -Syu'\n\
+             [2024-01-15T11:00:00+0100] [PACMAN] Running 'pacman -Syu'\n\
+             [2024-01-15T12:00:00+0100] [PACMAN] Running 'pacman -S neovim'\n"
+        )
+        .unwrap();
+
+        let counts = command_counts(
+            LogReader::open(file.path())
+                .entries()
+                .filter_map(Result::ok),
+        );
+
+        assert_eq!(counts.get("pacman -Syu"), Some(&2));
+        assert_eq!(counts.get("pacman -S neovim"), Some(&1));
+    }
+
+    #[test]
+    fn test_entries_yields_all_line_types() {
+        let file = create_transaction_log();
+        let entries: Vec<_> = LogReader::open(file.path())
+            .entries()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        assert_eq!(entries.len(), 6);
+        assert!(matches!(entries[0].event, Event::Command(_)));
+        assert!(matches!(entries[2].event, Event::TransactionStart));
     }
 }
