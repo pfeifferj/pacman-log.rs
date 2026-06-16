@@ -1,6 +1,10 @@
 //! A Rust library for parsing and querying pacman logs.
 //!
-//! # Example
+//! [`LogReader`] iterates package operations ([`LogEntry`]); [`LogReader::entries`]
+//! yields every line type ([`Entry`]) including pacman commands and transaction
+//! markers, and [`LogReader::transactions`] groups operations into commits.
+//!
+//! # Package operations
 //!
 //! ```no_run
 //! use pacman_log::{LogReader, Action};
@@ -23,6 +27,20 @@
 //! let entry = pacman_log::parse_line(
 //!     "[2024-01-15T10:30:45+0100] [ALPM] installed neovim (0.9.4-1)"
 //! );
+//! ```
+//!
+//! # Transactions and commands
+//!
+//! ```no_run
+//! use pacman_log::{LogReader, command_counts};
+//!
+//! // Each commit, tagged with the pacman command that triggered it
+//! for txn in LogReader::system().transactions().filter_map(Result::ok) {
+//!     println!("{:?}: {} operations", txn.command, txn.operations.len());
+//! }
+//!
+//! // Most-run commands across the whole log
+//! let counts = command_counts(LogReader::system().entries().filter_map(Result::ok));
 //! ```
 
 use chrono::{DateTime, FixedOffset};
