@@ -6,6 +6,7 @@ authors = ["Josephine Pfeiffer <hi@josie.lol>"]
 description = "A Rust library for parsing and querying pacman logs"
 license = "GPL-3.0"
 repository = "https://github.com/pfeifferj/pacman-log.rs"
+documentation = "https://docs.rs/pacman-log"
 keywords = ["pacman", "archlinux", "log", "parser"]
 categories = ["parsing", "filesystem"]
 
